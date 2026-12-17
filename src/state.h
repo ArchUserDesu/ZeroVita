@@ -7,6 +7,7 @@
 #define NETWORK_PATH DATA_DIR "/network.txt"
 #define STATUS_PATH DATA_DIR "/status.bin"
 #define STOP_PATH DATA_DIR "/stop"
+#define CONNECT_PATH DATA_DIR "/connect"
 
 enum Phase {
     STARTING, CONNECTING, AUTHORIZE, CONNECTED, NETWORK_NOT_FOUND,

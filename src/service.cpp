@@ -139,13 +139,22 @@ int main() {
         zts_init_set_port(9993);
         rc = zts_node_start();
         if (rc == ZTS_ERR_OK) {
-            while (serving() && !zts_node_is_online()) {
-                report(network_phase());
+            // Join as soon as libzt creates the node. The controller and peers
+            // can come online after the join is queued.
+            const uint64_t deadline = sceKernelGetSystemTimeWide() + UINT64_C(180000000);
+            while (serving()) {
+                const uint64_t node = zts_node_get_id();
+                if (node && node < (UINT64_C(1) << 40)) {
+                    rc = zts_net_join(state.network);
+                    if (rc == ZTS_ERR_OK) run_network();
+                    break;
+                }
+                if (sceKernelGetSystemTimeWide() >= deadline) {
+                    rc = ZTS_ERR_SERVICE;
+                    break;
+                }
+                report(CONNECTING);
                 sceKernelDelayThread(500000);
-            }
-            if (serving()) {
-                rc = zts_net_join(state.network);
-                if (rc == ZTS_ERR_OK) run_network();
             }
             zts_node_stop();
         }

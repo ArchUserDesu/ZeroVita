@@ -57,7 +57,7 @@ def pack(build, stage, package, sdk):
         str(sdk / "vita-mksfoex"), "-s", f"TITLE_ID={TITLE}", "-s", "CATEGORY=gdc",
         "-d", "ATTRIBUTE=16814080", "-d", "ATTRIBUTE_MINOR=17",
         "-d", "PSP2_SYSTEM_VER=56623104", "-s", f"CONTENT_ID={content_id(TITLE)}",
-        "-s", "APP_VER=01.01", "ZeroVita", str(sys / "param.sfo"),
+        "-s", "APP_VER=01.02", "ZeroVita", str(sys / "param.sfo"),
     ], check=True)
     subprocess.run([
         str(sdk / "vita-mksfoex"), "-s", f"TITLE_ID={SERVICE}", "-s", "CATEGORY=gdd",

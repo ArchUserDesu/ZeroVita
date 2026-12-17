@@ -4,17 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <psp2/bgapputil.h>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/gxm.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/sharedfb.h>
-#include <psp2/sysmodule.h>
 
 unsigned int _newlib_heap_size_user = 512 * 1024;
 
@@ -32,7 +31,9 @@ typedef struct Page {
     char entry[17], feedback[64];
 } Page;
 
-static uint32_t frame[HEIGHT][WIDTH] __attribute__((aligned(64)));
+static uint32_t (*frame)[WIDTH];
+
+int start_background(uint64_t network);
 
 static void fill(int x, int y, int w, int h, uint32_t color) {
     for (int dy = 0; dy < h; ++dy) {
@@ -107,7 +108,7 @@ static void dashboard(const Page *page, const Status *status, int active) {
             default: break;
         }
     } else if (page->network) {
-        message = "Connect to your saved ZeroTier network.";
+        message = "Choose Connect, then open ZeroVita again.";
     }
     if (page->stopping) {
         title = "Disconnecting";
@@ -191,14 +192,6 @@ static void edit_network(Page *page, unsigned pressed) {
     }
 }
 
-static int start_service(void) {
-    int rc = sceSysmoduleLoadModule(SCE_SYSMODULE_BG_APP_UTIL);
-    if (rc < 0) return rc;
-    if (path_exists(STOP_PATH) && sceIoRemove(STOP_PATH) < 0) return -1;
-    sceIoRemove(STATUS_PATH);
-    return sceBgAppUtilStartBgApp(0);
-}
-
 static int valid_frame(const SceSharedFbInfo *info) {
     uintptr_t first = (uintptr_t)info->fb_base, second = (uintptr_t)info->fb_base2;
     const unsigned pitch = info->stride >= WIDTH * 4 ? info->stride / 4 : info->stride;
@@ -231,10 +224,29 @@ static SceUID open_framebuffer(void) {
 }
 
 int main(void) {
-    const SceUID mount = sceIoOpen("app0:eboot.bin", SCE_O_RDONLY, 0);
     sceIoMkdir(DATA_DIR, 0700);
-    SceUID fb = open_framebuffer();
     Page page = {.network = read_network()};
+    Status previous = {0};
+    int fresh = read_status(&previous);
+    int pending = path_exists(CONNECT_PATH);
+    // Start from a new LiveArea launch before mapping the shared framebuffer.
+    if (page.network && (pending || (!fresh && !path_exists(STOP_PATH)))) {
+        if (pending) sceIoRemove(CONNECT_PATH);
+        return start_background(page.network);
+    }
+
+    const unsigned frame_bytes = WIDTH * HEIGHT * sizeof(uint32_t);
+    const unsigned allocation = (frame_bytes + 4095) & ~4095U;
+    SceUID block = sceKernelAllocMemBlock("ZeroVita frame", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                         allocation, NULL);
+    if (block < 0) return 1;
+    void *address = NULL;
+    if (sceKernelGetMemBlockBase(block, &address) < 0 || !address) {
+        sceKernelFreeMemBlock(block);
+        return 1;
+    }
+    frame = address;
+    const SceUID fb = open_framebuffer();
     unsigned old_buttons = 0;
     int unseen_frames = 0;
     if (fb >= 0) for (;;) {
@@ -266,15 +278,10 @@ int main(void) {
                     page.editing = 1;
                     page.feedback[0] = '\0';
                 } else {
-                    // Release the shared display before AppMgr starts the background title.
-                    sceSharedFbClose(fb);
-                    fb = -1;
-                    int rc = start_service();
+                    int rc = write_file(CONNECT_PATH, "", 0);
                     if (rc >= 0) break;
                     snprintf(page.feedback, sizeof page.feedback,
-                        "Could not start service (%08x).", (unsigned)rc);
-                    fb = open_framebuffer();
-                    if (fb < 0) break;
+                        "Could not queue connection (%08x).", (unsigned)rc);
                 }
             }
         }
@@ -290,7 +297,7 @@ int main(void) {
                 sceDisplayWaitVblankStart();
                 unsigned stride = info.stride >= WIDTH * 4 ? info.stride / 4 : info.stride;
                 uint32_t *back = info.fb_base2;
-                if (stride == WIDTH) sceClibMemcpy(back, frame, sizeof frame);
+                if (stride == WIDTH) sceClibMemcpy(back, frame, frame_bytes);
                 else for (unsigned y = 0; y < HEIGHT; ++y)
                     sceClibMemcpy(back + y * stride, frame[y], sizeof frame[y]);
                 unseen_frames = 0;
@@ -298,11 +305,11 @@ int main(void) {
             sceSharedFbEnd(fb);
         } else ++unseen_frames;
         if (unseen_frames >= 40) break;
-
+        sceKernelDelayThread(1000);
     }
 
     if (fb >= 0) sceSharedFbClose(fb);
-    if (mount >= 0) sceIoClose(mount);
+    sceKernelFreeMemBlock(block);
     sceKernelExitProcess(0);
     return 0;
 }
