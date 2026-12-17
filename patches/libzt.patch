@@ -1,0 +1,484 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 24b1d79..3f771cf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.0)
++cmake_minimum_required(VERSION 3.5)
+ project(zt)
+ find_package(Threads)
+ 
+@@ -71,7 +71,7 @@ set(CMAKE_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/bin)
+ set(LIBRARY_OUTPUT_PATH ${CMAKE_CURRENT_BINARY_DIR}/lib)
+ set(EXECUTABLE_OUTPUT_PATH ${CMAKE_BINARY_DIR})
+ set(INTERMEDIATE_LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/lib/intermediate)
+-if(UNIX)
++if(UNIX OR DEFINED ENV{VITASDK})
+     set(LWIP_PORT_DIR ${PROJ_DIR}/ext/lwip-contrib/ports/unix/port)
+ endif()
+ 
+@@ -350,7 +350,9 @@ endif()
+ # ------------------------------------------------------------------------------
+ 
+ set(ZT_FLAGS "${ZT_FLAGS} -DZT_SDK=1")
+-set(ZT_FLAGS "${ZT_FLAGS} -DZT_USE_MINIUPNPC=1")
++if(NOT DEFINED ENV{VITASDK})
++    set(ZT_FLAGS "${ZT_FLAGS} -DZT_USE_MINIUPNPC=1")
++endif()
+ set(ZT_FLAGS "${ZT_FLAGS} -D_USING_LWIP_DEFINITIONS_=0")
+ 
+ if (NOT BUILD_WIN)
+@@ -576,6 +578,7 @@ if(BUILD_STATIC_LIB)
+     set_target_properties(libnatpmp_obj PROPERTIES COMPILE_FLAGS "-DNATPMP_EXPORTS")
+ 
+     # miniupnpc_obj
++    if(NOT DEFINED ENV{VITASDK})
+     add_library(miniupnpc_obj OBJECT ${libminiupnpcSrcGlob})
+     target_compile_definitions(
+         miniupnpc_obj
+@@ -593,6 +596,7 @@ if(BUILD_STATIC_LIB)
+     if(BUILD_DARWIN AND NOT BUILD_IOS_FRAMEWORK)
+         target_compile_definitions(miniupnpc_obj PRIVATE MACOSX)
+     endif()
++    endif()
+ 
+     # lwip_obj
+     add_library(lwip_obj OBJECT ${lwipSrcGlob})
+@@ -616,6 +620,7 @@ set_target_properties(natpmp_pic PROPERTIES COMPILE_FLAGS "-DNATPMP_EXPORTS"
+     POSITION_INDEPENDENT_CODE ON)
+ 
+ # miniupnpc_pic
++if(NOT DEFINED ENV{VITASDK})
+ add_library(miniupnpc_pic ${libminiupnpcSrcGlob})
+ target_compile_definitions(
+     miniupnpc_pic
+@@ -632,6 +637,7 @@ target_compile_definitions(
+                     ENABLE_STRNATPMPERR
+                     OS_STRING=\"Darwin/15.0.0\")
+ set_target_properties(miniupnpc_pic PROPERTIES POSITION_INDEPENDENT_CODE ON)
++endif()
+ 
+ # lwip_pic
+ add_library(lwip_pic ${lwipSrcGlob})
+@@ -657,8 +663,11 @@ if(BUILD_STATIC_LIB)
+     add_library(
+         ${STATIC_LIB_NAME} STATIC
+         $<TARGET_OBJECTS:zt_pic> $<TARGET_OBJECTS:zto_pic>
+-        $<TARGET_OBJECTS:natpmp_pic> $<TARGET_OBJECTS:miniupnpc_pic>
++        $<TARGET_OBJECTS:natpmp_pic>
+         $<TARGET_OBJECTS:lwip_pic> ${libztSrcGlob})
++    if(NOT DEFINED ENV{VITASDK})
++        target_sources(${STATIC_LIB_NAME} PRIVATE $<TARGET_OBJECTS:miniupnpc_pic>)
++    endif()
+     set_target_properties(
+         ${STATIC_LIB_NAME}
+         PROPERTIES LINKER_LANGUAGE CXX
+@@ -677,6 +686,12 @@ if(BUILD_STATIC_LIB)
+     endif()
+ endif() # BUILD_STATIC_LIB
+ 
++# Vita ELF conversion does not support ARM GOT/PIC relocations.
++if(DEFINED ENV{VITASDK})
++    set_target_properties(zto_pic natpmp_pic lwip_pic zt_pic ${STATIC_LIB_NAME}
++        PROPERTIES POSITION_INDEPENDENT_CODE OFF)
++endif()
++
+ # ------------------------------------------------------------------------------
+ # |                                SHARED LIB                                  |
+ # ------------------------------------------------------------------------------
+diff --git a/include/ZeroTierSockets.h b/include/ZeroTierSockets.h
+index ba9732a..9831847 100644
+--- a/include/ZeroTierSockets.h
++++ b/include/ZeroTierSockets.h
+@@ -2117,7 +2117,11 @@ ZTS_API int ZTCALL zts_bsd_close(int fd);
+ /* FD_SET used for lwip_select */
+ 
+ #define LWIP_SOCKET_OFFSET 0
++#ifdef __vita__
++#define MEMP_NUM_NETCONN   128
++#else
+ #define MEMP_NUM_NETCONN   1024
++#endif
+ 
+ #ifndef ZTS_FD_SET
+ #undef ZTS_FD_SETSIZE
+diff --git a/src/Controls.cpp b/src/Controls.cpp
+index 8aa0a72..fb9196e 100644
+--- a/src/Controls.cpp
++++ b/src/Controls.cpp
+@@ -589,7 +589,19 @@ int zts_node_start()
+     // TODO: Check success
+ #else
+     pthread_t service_thread;
+-    if ((res = pthread_create(&service_thread, NULL, _runNodeService, (void*)NULL)) != 0) {}
++#ifdef __vita__
++        pthread_attr_t service_attr;
++        pthread_attr_init(&service_attr);
++#ifdef VITA_ZT_LEAN
++        pthread_attr_setstacksize(&service_attr, 1024 * 1024);
++#else
++        pthread_attr_setstacksize(&service_attr, 2 * 1024 * 1024);
++#endif
++        res = pthread_create(&service_thread, &service_attr, _runNodeService, (void*)NULL);
++        pthread_attr_destroy(&service_attr);
++#else
++        res = pthread_create(&service_thread, NULL, _runNodeService, (void*)NULL);
++#endif
+ #endif
+ #if defined(__linux__)
+     // pthread_setname_np(service_thread, ZTS_SERVICE_THREAD_NAME);
+diff --git a/src/NodeService.cpp b/src/NodeService.cpp
+index 036f406..f91fb80 100644
+--- a/src/NodeService.cpp
++++ b/src/NodeService.cpp
+@@ -27,6 +27,9 @@
+ #include "Node.hpp"
+ #include "Utilities.hpp"
+ #include "VirtualTap.hpp"
++#ifdef __vita__
++#include <psp2/net/netctl.h>
++#endif
+ 
+ #if defined(__WINDOWS__)
+ #include <iphlpapi.h>
+@@ -41,6 +44,7 @@
+ 
+ namespace ZeroTier {
+ 
++
+ static int SnodeVirtualNetworkConfigFunction(
+     ZT_Node* node,
+     void* uptr,
+@@ -414,6 +418,26 @@ NodeService::ReasonForTermination NodeService::run()
+                 }
+             }
+ 
++            // Bringing an lwIP interface up can emit a frame immediately.
++            // Do it outside the core's network-config callback, so the frame
++            // cannot recursively enter the ZeroTier core while it is locked.
++#ifdef __vita__
++            std::vector<void*> netifsToActivate;
++            {
++                Mutex::Lock _l(_nets_m);
++                for (std::map<uint64_t, NetworkState>::const_iterator n(_nets.begin()); n != _nets.end(); ++n)
++                    if (n->second.tap && n->second.tap->netif4)
++                        netifsToActivate.push_back(n->second.tap->netif4);
++            }
++            for (std::vector<void*>::iterator n(netifsToActivate.begin()); n != netifsToActivate.end(); ++n) {
++                zts_lwip_activate_netif(*n);
++            }
++#endif
++
++#ifdef __vita__
++            drainTapFrames();
++#endif
++
+             // Generate callback messages for user application
+             generateSyntheticEvents();
+ 
+@@ -468,7 +492,12 @@ NodeService::ReasonForTermination NodeService::run()
+             }
+ 
+             // Sync information about physical network interfaces
+-            if ((now - lastLocalInterfaceAddressCheck) >= ZT_LOCAL_INTERFACE_CHECK_INTERVAL) {
++#ifdef __vita__
++            const int64_t localCheckInterval = 5000;
++#else
++            const int64_t localCheckInterval = ZT_LOCAL_INTERFACE_CHECK_INTERVAL;
++#endif
++            if ((now - lastLocalInterfaceAddressCheck) >= localCheckInterval) {
+                 lastLocalInterfaceAddressCheck = now;
+ 
+                 _node->clearLocalInterfaceAddresses();
+@@ -483,9 +512,23 @@ NodeService::ReasonForTermination NodeService::run()
+                 }
+ #endif
+ 
++#ifdef __vita__
++                // Binding to a wildcard leaves no LAN endpoint to advertise.
++                SceNetCtlInfo info = {};
++                struct in_addr v4 = {};
++                if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) == 0
++                    && inet_pton(AF_INET, info.ip_address, &v4) == 1 && v4.s_addr) {
++                    for (unsigned int port : _ports) {
++                        if (!port) continue;
++                        InetAddress local(v4.s_addr, port);
++                        _node->addLocalInterfaceAddress(&local);
++                    }
++                }
++#else
+                 std::vector<InetAddress> boundAddrs(_binder.allBoundLocalInterfaceAddresses());
+                 for (std::vector<InetAddress>::const_iterator i(boundAddrs.begin()); i != boundAddrs.end(); ++i)
+                     _node->addLocalInterfaceAddress(reinterpret_cast<const struct sockaddr_storage*>(&(*i)));
++#endif
+             }
+ 
+             // Clean peers.d periodically
+@@ -496,7 +539,9 @@ NodeService::ReasonForTermination NodeService::run()
+                     now - 2592000000LL);   // delete older than 30 days
+             }
+ 
+-            const unsigned long delay = (dl > now) ? (unsigned long)(dl - now) : 100;
++            // The Vita has no host interface notifications. Revisit tap
++            // activation and multicast subscriptions at least once a second.
++            const unsigned long delay = (dl > now) ? std::min((unsigned long)(dl - now), 25UL) : 25;
+             clockShouldBe = now + (uint64_t)delay;
+             _phy.poll(delay);
+         }
+@@ -1139,6 +1184,7 @@ void NodeService::generateSyntheticEvents()
+         return;
+     }
+     // Generate messages to be dequeued by the callback message thread
++    {
+     Mutex::Lock _l(_nets_m);
+     for (std::map<uint64_t, NetworkState>::iterator n(_nets.begin()); n != _nets.end(); ++n) {
+         auto netState = n->second;
+@@ -1176,6 +1222,7 @@ void NodeService::generateSyntheticEvents()
+         }
+         netState.tap->_networkStatus = mostRecentStatus;
+     }
++    }
+     ZT_PeerList* pl = _node->peers();
+     if (pl) {
+         for (unsigned long i = 0; i < pl->peerCount; ++i) {
+@@ -1923,6 +1970,16 @@ void NodeService::tapFrameHandler(
+     const void* data,
+     unsigned int len)
+ {
++#ifdef __vita__
++    // lwIP calls linkoutput with its core lock held. Only the service
++    // thread may enter ZeroTier, whose callbacks can acquire that lock.
++    if (!data || !len || len > ZT_MAX_MTU) return;
++    Mutex::Lock lock(_tapFramesMutex);
++    if (_tapFrames.size() >= 128) return;
++    const auto* bytes = static_cast<const unsigned char*>(data);
++    _tapFrames.push_back({net_id, from.toInt(), to.toInt(), etherType, vlanId,
++                         std::vector<unsigned char>(bytes, bytes + len)});
++#else
+     _node->processVirtualNetworkFrame(
+         (void*)0,
+         OSUtils::now(),
+@@ -1934,8 +1991,25 @@ void NodeService::tapFrameHandler(
+         data,
+         len,
+         &_nextBackgroundTaskDeadline);
++#endif
+ }
+ 
++#ifdef __vita__
++void NodeService::drainTapFrames()
++{
++    std::vector<TapFrame> frames;
++    {
++        Mutex::Lock lock(_tapFramesMutex);
++        frames.swap(_tapFrames);
++    }
++    for (const auto& frame : frames) {
++        _node->processVirtualNetworkFrame(nullptr, OSUtils::now(), frame.network,
++            frame.from, frame.to, frame.type, frame.vlan, frame.payload.data(),
++            frame.payload.size(), &_nextBackgroundTaskDeadline);
++    }
++}
++#endif
++
+ int NodeService::shouldBindInterface(const char* ifname, const InetAddress& ifaddr)
+ {
+ #if defined(__linux__) || defined(linux) || defined(__LINUX__) || defined(__linux)
+diff --git a/src/NodeService.hpp b/src/NodeService.hpp
+index c600bbc..8865bd0 100644
+--- a/src/NodeService.hpp
++++ b/src/NodeService.hpp
+@@ -234,6 +234,16 @@ class NodeService {
+ 
+     /** Lock to control access to network configuration data */
+     Mutex _nets_m;
++#ifdef __vita__
++    struct TapFrame {
++        uint64_t network, from, to;
++        unsigned int type, vlan;
++        std::vector<unsigned char> payload;
++    };
++    Mutex _tapFramesMutex;
++    std::vector<TapFrame> _tapFrames;
++    void drainTapFrames();
++#endif
+     /** Lock to control access to storage data */
+     Mutex _store_m;
+     /** Lock to control access to service run state */
+diff --git a/src/VirtualTap.cpp b/src/VirtualTap.cpp
+index 933a4d7..398e3a9 100644
+--- a/src/VirtualTap.cpp
++++ b/src/VirtualTap.cpp
+@@ -79,32 +79,40 @@ VirtualTap::VirtualTap(
+     , _mac(mac)
+     , _mtu(mtu)
+     , _net_id(net_id)
++#ifndef VITA_ZT_LEAN
+     , _phy(this, false, true)
++#endif
+ {
+     OSUtils::ztsnprintf(vtap_full_name, VTAP_NAME_LEN, "libzt-vtap-%llx", _net_id);
++#ifndef VITA_ZT_LEAN
+ #ifndef __WINDOWS__
+     ::pipe(_shutdownSignalPipe);
+ #endif
+     // Start virtual tap thread and stack I/O loops
+     _thread = Thread::start(this);
++#endif
+ }
+ 
+ VirtualTap::~VirtualTap()
+ {
+     _run = false;
++#ifndef VITA_ZT_LEAN
+ #ifndef __WINDOWS__
+     ::write(_shutdownSignalPipe[1], "\0", 1);
+ #endif
+     _phy.whack();
++#endif
+     zts_lwip_remove_netif(netif4);
+     netif4 = NULL;
+     zts_lwip_remove_netif(netif6);
+     netif6 = NULL;
++#ifndef VITA_ZT_LEAN
+     Thread::join(_thread);
+ #ifndef __WINDOWS__
+     ::close(_shutdownSignalPipe[0]);
+     ::close(_shutdownSignalPipe[1]);
+ #endif
++#endif
+ }
+ 
+ void VirtualTap::lastConfigUpdate(uint64_t lastConfigUpdateTime)
+@@ -236,6 +244,7 @@ void VirtualTap::setMtu(unsigned int mtu)
+     _mtu = mtu;
+ }
+ 
++#ifndef VITA_ZT_LEAN
+ void VirtualTap::threadMain() throw()
+ {
+     fd_set readfds, nullfds;
+@@ -268,6 +277,8 @@ void VirtualTap::threadMain() throw()
+     }
+ }
+ 
++#endif
++
+ //----------------------------------------------------------------------------//
+ // Netif driver code for lwIP network stack                                   //
+ //----------------------------------------------------------------------------//
+@@ -498,8 +509,10 @@ static err_t zts_netif_init4(struct netif* n)
+     n->linkoutput = zts_lwip_eth_tx;
+     n->output = etharp_output;
+     n->mtu = std::min(LWIP_MTU, (int)tap->_mtu);
+-    n->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_IGMP | NETIF_FLAG_MLD6
+-               | NETIF_FLAG_LINK_UP | NETIF_FLAG_UP;
++    n->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_IGMP | NETIF_FLAG_MLD6;
++#ifndef __vita__
++    n->flags |= NETIF_FLAG_LINK_UP | NETIF_FLAG_UP;
++#endif
+     n->hwaddr_len = sizeof(n->hwaddr);
+     tap->_mac.copyTo(n->hwaddr, n->hwaddr_len);
+     return ERR_OK;
+@@ -548,7 +561,19 @@ void zts_lwip_init_interface(void* tapref, const InetAddress& ip)
+         ip4.addr = *((u32_t*)ip.rawIpData());
+         netmask.addr = *((u32_t*)ip.netmask().rawIpData());
+         LOCK_TCPIP_CORE();
+-        netif_add(n, &ip4, &netmask, &gw, (void*)vtap, zts_netif_init4, tcpip_input);
++        if (!netif_add(n, &ip4, &netmask, &gw, (void*)vtap, zts_netif_init4, tcpip_input)) {
++            UNLOCK_TCPIP_CORE();
++            if (isNewNetif) {
++                delete n;
++                --netifCount;
++            }
++            return;
++        }
++#ifndef __vita__
++        netif_set_link_up(n);
++        netif_set_up(n);
++        netif_set_default(n);
++#endif
+         vtap->netif4 = (void*)n;
+         UNLOCK_TCPIP_CORE();
+         snprintf(
+@@ -613,6 +638,19 @@ void zts_lwip_init_interface(void* tapref, const InetAddress& ip)
+     }
+ }
+ 
++void zts_lwip_activate_netif(void* netif)
++{
++    if (!netif) return;
++    struct netif* n = (struct netif*)netif;
++    LOCK_TCPIP_CORE();
++    if (!netif_is_up(n)) {
++        netif_set_link_up(n);
++        netif_set_up(n);
++        netif_set_default(n);
++    }
++    UNLOCK_TCPIP_CORE();
++}
++
+ void zts_lwip_remove_address_from_netif(void* tapref, const InetAddress& ip)
+ {
+     if (! tapref) {
+diff --git a/src/VirtualTap.hpp b/src/VirtualTap.hpp
+index 69cd8d7..ce6745c 100644
+--- a/src/VirtualTap.hpp
++++ b/src/VirtualTap.hpp
+@@ -124,7 +124,9 @@ class VirtualTap {
+     /**
+      * Calls main network stack loops
+      */
++#ifndef VITA_ZT_LEAN
+     void threadMain() throw();
++#endif
+ 
+     /**
+      * For moving data onto the ZeroTier virtual wire
+@@ -164,11 +166,13 @@ class VirtualTap {
+     MAC _mac;
+     unsigned int _mtu;
+     uint64_t _net_id;
++#ifndef VITA_ZT_LEAN
+     Phy<VirtualTap*> _phy;
+ 
+     Thread _thread;
+ 
+     int _shutdownSignalPipe[2] = { 0 };
++#endif
+ 
+     std::vector<MulticastGroup> _multicastGroups;
+     Mutex _multicastGroups_m;
+@@ -263,6 +267,7 @@ void zts_lwip_start_dhcp(void* netif);
+  * @param ip Virtual IP address for this ZeroTier VirtualTap interface
+  */
+ void zts_lwip_init_interface(void* tapref, const InetAddress& ip);
++void zts_lwip_activate_netif(void* netif);
+ 
+ /**
+  * @brief Remove an assigned address from an lwIP netif
+diff --git a/src/lwipopts.h b/src/lwipopts.h
+index 5ddb269..b45510f 100644
+--- a/src/lwipopts.h
++++ b/src/lwipopts.h
+@@ -57,6 +57,8 @@
+ #if __ANDROID__
+ //#define LWIP_PROVIDE_ERRNO              0
+ #define SOCKLEN_T_DEFINED
++#elif defined(__vita__)
++/* Use Vita's thread-local errno from <errno.h>. */
+ #elif !defined(_MSC_VER)
+ #define LWIP_PROVIDE_ERRNO              1
+ #endif
+@@ -86,7 +88,11 @@
+ #define LWIP_MTU                        2800
+ #define LWIP_CHKSUM_ALGORITHM           2
+ // memory
++#ifdef __vita__
++#define MEMP_NUM_NETCONN                128
++#else
+ #define MEMP_NUM_NETCONN                1024
++#endif
+ #define MEMP_NUM_NETBUF                 2
+ #define MEMP_NUM_TCPIP_MSG_API          1024
+ #define MEMP_NUM_TCPIP_MSG_INPKT        1024
